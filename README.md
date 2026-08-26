@@ -48,6 +48,80 @@ graph TD
 
 ---
 
+## 📂 Codebase Directory & File Architecture
+
+An overview of every component and subsystem across the repository:
+
+### 1. Header Interfaces (`include/singularity/`)
+| File | Subsystem | Responsibility |
+| :--- | :--- | :--- |
+| [`types.h`](file:///include/singularity/types.h) | **Type System** | Defines data types (`FLOAT32`, `FLOAT16`, `INT32`), device targets (`CPU`, `CUDA`), and CUDA error handling macros (`CUDA_CHECK`). |
+| [`config.h`](file:///include/singularity/config.h) | **Configuration** | Hyperparameter structs (`ModelConfig`, `TrainingConfig`) and exact 7B (128k context) and 125M architecture presets. |
+| [`memory/tensor.h`](file:///include/singularity/memory/tensor.h) | **Tensor Core** | Multi-dimensional tensor class with strided views, autograd tracking, slicing, and host/device memory semantics. |
+| [`memory/memory_pool.h`](file:///include/singularity/memory/memory_pool.h) | **Memory Arena** | 256-byte aligned caching memory pool and arena allocator for zero-overhead GPU memory reuse. |
+| [`data/dataloader.h`](file:///include/singularity/data/dataloader.h) | **Data Ingestion** | Memory-mapped binary token dataset reader with randomized batch sampling and next-token target offsets. |
+| [`tokenizer/bpe.h`](file:///include/singularity/tokenizer/bpe.h) | **Tokenizer** | C++ Byte-Pair Encoding (BPE) subword tokenizer with vocabulary and merge-rule deserialization. |
+| [`inference/kv_cache.h`](file:///include/singularity/inference/kv_cache.h) | **Inference Engine** | Pre-allocated multi-layer Key-Value Cache manager with dynamic sequence prefix slicing. |
+| [`inference/sampler.h`](file:///include/singularity/inference/sampler.h) | **Sampling** | Temperature, Top-K, and Top-P (nucleus) multinomial token sampler. |
+| [`distributed/nccl_comm.h`](file:///include/singularity/distributed/nccl_comm.h) | **Distributed** | Multi-GPU NCCL communicator singleton with automatic inter-process rendezvous. |
+| [`distributed/ring_attention.h`](file:///include/singularity/distributed/ring_attention.h) | **Context Parallelism** | Ring Attention manager for sharding 128k sequence contexts across multi-GPU clusters. |
+| [`optim/adamw.h`](file:///include/singularity/optim/adamw.h) | **Optimizer** | Fused AdamW optimizer with decoupled weight decay, gradient clipping, and cosine warmup scheduler. |
+| [`nn/*.h`](file:///include/singularity/nn/) | **Neural Layers** | Class interfaces for `Module`, `Linear`, `Attention` (GQA), `MLP` (SwiGLU), `TransformerBlock`, and `SingularityModel`. |
+| [`kernels/*.cuh`](file:///include/singularity/kernels/) | **CUDA Kernels** | CUDA kernel header declarations for FlashAttention, RMSNorm, RoPE, SwiGLU, Cross-Entropy, AdamW, and GEMM. |
+
+---
+
+### 2. Execution Engines & CUDA Kernels (`src/`)
+| File | Subsystem | Responsibility |
+| :--- | :--- | :--- |
+| [`main.cu`](file:///src/main.cu) | **CLI Application** | Main binary entry point supporting training (`train`), attention benchmarking (`benchmark`), and generation (`generate`). |
+| [`memory/tensor.cu`](file:///src/memory/tensor.cu) | **Tensor Operations** | Native GPU memory allocation, host/device transfers, reshape/view logic, and gradient buffer management. |
+| [`memory/memory_pool.cu`](file:///src/memory/memory_pool.cu) | **Memory Management** | High-speed GPU arena caching pool eliminating runtime `cudaMalloc` / `cudaFree` synchronization bottlenecks. |
+| [`kernels/flash_attention.cu`](file:///src/kernels/flash_attention.cu) | **Attention Engine** | Tiled SRAM FlashAttention forward and backward kernels with online softmax and register accumulation. |
+| [`kernels/rmsnorm.cu`](file:///src/kernels/rmsnorm.cu) | **Normalization** | Fused RMSNorm forward and backward kernels using single-pass warp-shuffle (`__shfl_down_sync`) reductions. |
+| [`kernels/rope.cu`](file:///src/kernels/rope.cu) | **Positional Embeddings** | Fused Rotary Positional Embedding (RoPE) forward and inverse rotations with $\theta = 500,000$. |
+| [`kernels/swiglu.cu`](file:///src/kernels/swiglu.cu) | **Activations** | Fused SwiGLU activation forward pass and analytical gradient backpropagation kernel. |
+| [`kernels/cross_entropy.cu`](file:///src/kernels/cross_entropy.cu) | **Loss Engine** | Fused Cross-Entropy loss with online LogSumExp and analytical gradient calculation in a single pass. |
+| [`kernels/adamw.cu`](file:///src/kernels/adamw.cu) | **Optimization** | Fused AdamW GPU kernel updating weights, first momentum, and second momentum simultaneously. |
+| [`kernels/gemm.cu`](file:///src/kernels/gemm.cu) | **Matrix Multiplication** | Thread-local cuBLAS GEMM wrapper and custom 2D tiled matrix multiplication kernels. |
+| [`kernels/elementwise.cu`](file:///src/kernels/elementwise.cu) | **Elementwise Math** | Fused GPU addition, in-place accumulation, and gradient scaling kernels. |
+| [`nn/linear.cpp`](file:///src/nn/linear.cpp) | **Linear Projection** | Fully-connected layer forward ($Y = X W^T$) and backward ($dX = dY W, dW += dY^T X$). |
+| [`nn/attention.cpp`](file:///src/nn/attention.cpp) | **Attention Block** | Grouped-Query Attention layer autograd orchestration (Q/K/V/O projections, RoPE, and FlashAttention). |
+| [`nn/mlp.cpp`](file:///src/nn/mlp.cpp) | **Feed-Forward Block** | SwiGLU MLP layer autograd orchestration (Gate, Up, and Down projections). |
+| [`nn/transformer_block.cpp`](file:///src/nn/transformer_block.cpp) | **Transformer Block** | Transformer Decoder Block autograd wiring with Pre-RMSNorm and dual residual skip pathways. |
+| [`nn/model.cu`](file:///src/nn/model.cu) | **7B Transformer** | Complete 7.24B model autograd graph, embedding kernels, forward loss, backward pass, and checkpoint serialization. |
+| [`optim/adamw.cpp`](file:///src/optim/adamw.cpp) | **Optimizer Logic** | Global gradient norm clipping, learning rate warmup/decay scheduling, and parameter step orchestration. |
+| [`distributed/nccl_comm.cu`](file:///src/distributed/nccl_comm.cu) | **Multi-GPU NCCL** | Inter-GPU `ncclAllReduce` gradient synchronization, file rendezvous bootstrap, and stream management. |
+| [`distributed/ring_attention.cu`](file:///src/distributed/ring_attention.cu) | **Context Parallelism** | Ring Attention token communication and online softmax LogSumExp rescaling across GPU ranks. |
+| [`inference/kv_cache.cu`](file:///src/inference/kv_cache.cu) | **Inference Cache** | Autoregressive Key-Value Cache state updates and dynamic sequence slicing. |
+| [`inference/sampler.cu`](file:///src/inference/sampler.cu) | **Token Sampler** | High-speed GPU Top-K, Top-P, and Temperature multinomial distribution token sampling. |
+| [`tokenizer/bpe.cpp`](file:///src/tokenizer/bpe.cpp) | **BPE Tokenizer** | Greedy Byte-Pair Encoding subword encoder/decoder with JSON vocabulary loading. |
+| [`data/dataloader.cpp`](file:///src/data/dataloader.cpp) | **DataLoader** | Binary dataset file ingestion, memory-mapped streaming, and random batch extraction. |
+
+---
+
+### 3. Training Scripts & Distributed Launchers (`scripts/` & Root)
+| File | Responsibility |
+| :--- | :--- |
+| [`train.py`](file:///train.py) | High-level Python launcher and orchestrator for training, benchmarks, and dataset preparation. |
+| [`scripts/prepare_dataset.py`](file:///scripts/prepare_dataset.py) | Downloads raw datasets, trains true subword BPE merges, and exports tokenized binary `.bin` files. |
+| [`scripts/launch_distributed.sh`](file:///scripts/launch_distributed.sh) | Single-node multi-GPU bash launcher configuring NCCL variables and spawning worker processes. |
+| [`scripts/launch_multinode.py`](file:///scripts/launch_multinode.py) | Cloud multi-node distributed training orchestrator across GPU compute instances. |
+
+---
+
+### 4. Tests & Performance Benchmarks (`tests/` & `benchmarks/`)
+| File | Responsibility |
+| :--- | :--- |
+| [`tests/deep_math_audit.py`](file:///tests/deep_math_audit.py) | Microscopic gradient checking (finite difference) and RoPE 128k unitary orthogonality proofs. |
+| [`tests/verify_against_pytorch.py`](file:///tests/verify_against_pytorch.py) | Mathematical parity suite comparing FlashAttention, RMSNorm, RoPE, and Cross-Entropy against PyTorch golden references. |
+| [`tests/test_kernels.cu`](file:///tests/test_kernels.cu) | C++/CUDA unit tests verifying individual kernel numerical accuracy and error bounds. |
+| [`tests/test_autograd.cpp`](file:///tests/test_autograd.cpp) | End-to-end 2-layer autograd loss descent convergence verification test. |
+| [`benchmarks/bench_attention.cu`](file:///benchmarks/bench_attention.cu) | 128k FlashAttention latency (ms), effective compute throughput (TFLOPS), and memory avoidance profiler. |
+| [`benchmarks/bench_throughput.cpp`](file:///benchmarks/bench_throughput.cpp) | Full training step tokens-per-second throughput profiler. |
+
+---
+
 ## 📊 7B Architecture Specifications
 
 | Hyperparameter | Value | Description |
